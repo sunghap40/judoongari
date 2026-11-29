@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>주둥아리 배드민턴 · v28 안정화</title>
+  <title>주둥아리 배드민턴 · v29 회원 음영 안정화</title>
   <style>
     :root {
       --bg: #071827;
@@ -797,7 +797,8 @@
     body.theme-dark .member-muted,
     body.theme-dark .member-normal-name { color: #d7dee8 !important; }
     body.theme-dark .member-guest-name { color: #69a7ff !important; }
-    tr.member-no-attendance td { background: #fff4b8; }
+    /* 현재 미입장 상태를 나타내며 월간 출석 통계와 독립적입니다. */
+    tr.member-not-entered td { background: #fff4b8; }
     /* 운영진은 경고색 대신 부드러운 음영과 작은 역할 배지로 구분 */
     tr.member-admin-row td { background: #eaf5f1; }
     tr.member-admin-row td:first-child { box-shadow: inset 3px 0 #5d9e87; }
@@ -816,6 +817,12 @@
     body.theme-dark tr.member-admin-row td { background: #1c3730; }
     body.theme-dark .member-admin-name { color: #a6e2c9 !important; }
     body.theme-dark .admin-badge { background: #345b4b; color: #ddf6e9; }
+    tr.member-admin-row.member-not-entered td { background: #fff4b8; }
+    body.theme-dark tr.member-not-entered td { background: #66551e; color: #fff4ca; }
+    body.theme-dark tr.member-admin-row.member-not-entered td { background: #66551e; }
+    body.theme-dark tr.member-not-entered .member-normal-name,
+    body.theme-dark tr.member-not-entered .member-admin-name { color: #fff4ca !important; }
+    body.theme-dark tr.member-not-entered .manage-btn { color: #fff4ca; }
     .status-toggle {
       width: 46px;
       height: 40px;
@@ -3339,6 +3346,11 @@
       }
     }
 
+    function updateMemberRowShade(row, member) {
+      if (!row || !member) return;
+      row.classList.toggle("member-not-entered", !member.isGuest && member.status === "DEFAULT");
+    }
+
     function renderMembers() {
       $("memberAdminLocked").classList.toggle("hidden", state.isAdmin);
       $("memberAdminPanel").classList.toggle("hidden", !state.isAdmin);
@@ -3353,8 +3365,7 @@
         .filter((m) => !q || m.name.toLowerCase().includes(q))
         .forEach((m) => {
         const tr = document.createElement("tr");
-        const attendance = memberMonthlyAttendance(m.id);
-        if (!m.isGuest && attendance === 0) tr.classList.add("member-no-attendance");
+        updateMemberRowShade(tr, m);
         if (m.admin) tr.classList.add("member-admin-row");
         const statusIcon = m.status === "WAIT" || m.status === "PLAY" ? "Ⅱ" : "■";
         tr.innerHTML = `
@@ -3384,8 +3395,9 @@
     const pendingStatusChanges = new Set();
     async function toggleMemberStatus(id) {
       const member = state.members[id];
-      if (!member || pendingStatusChanges.has(id)) return;
+      if (!member || pendingStatusChanges.has(id) || exitAllInProgress) return;
       const previousStatus = member.status;
+      const previousUpdatedAt = member.updatedAt;
       const nextStatus = previousStatus === "WAIT" || previousStatus === "PLAY" ? "DEFAULT" : "WAIT";
       const timestamp = now();
       pendingStatusChanges.add(id);
@@ -3399,13 +3411,16 @@
         button.classList.toggle("off", nextStatus === "DEFAULT");
         button.classList.remove("play");
         button.disabled = true;
+        updateMemberRowShade(button.closest("tr"), member);
       }
       try {
         await dbPatch(`members/${id}`, { status: nextStatus, updatedAt: timestamp });
         toast(`${member.name} 상태: ${nextStatus}`);
       } catch (error) {
         member.status = previousStatus;
+        member.updatedAt = previousUpdatedAt;
         if (button) {
+          updateMemberRowShade(button.closest("tr"), member);
           button.textContent = previousStatus === "DEFAULT" ? "■" : "Ⅱ";
           button.classList.toggle("off", previousStatus === "DEFAULT");
         }
@@ -3669,7 +3684,7 @@
     async function adminExitAllWaiting() {
       if (!state.isAdmin) return noAdminAccess();
       if (exitAllInProgress) return;
-      if (promotionInProgress || finishingGames.size || startingGame) return toast("경기 처리 중입니다. 완료 후 다시 시도해주세요.");
+      if (promotionInProgress || finishingGames.size || startingGame || pendingStatusChanges.size) return toast("경기 또는 회원 상태 처리 중입니다. 완료 후 다시 시도해주세요.");
       if (!confirm("모든 회원을 퇴장시키고 운영 화면의 게임 횟수를 초기화할까요? 진행중 게임은 종료되며 기존 통계는 보존됩니다.")) return;
       exitAllInProgress = true;
       assignmentGeneration++;
