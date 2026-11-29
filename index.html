@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>주둥아리 배드민턴 · v24 안정화</title>
+  <title>주둥아리 배드민턴 · v28 안정화</title>
   <style>
     :root {
       --bg: #071827;
@@ -2289,18 +2289,23 @@
 
     // 경기 시작 전의 배정도 모든 회원 기기에 공유합니다.
     let assignmentsDirty = false;
+    let exitAllInProgress = false;
+    let assignmentGeneration = 0;
     let promotionInProgress = false;
     let lastQueuedAssignments = "";
     let assignmentsSaveTimer = null;
     let assignmentSaveChain = Promise.resolve();
     const assignmentsJson = () => JSON.stringify(state.courtAssignments || {});
     function scheduleAssignmentSave() {
+      if (exitAllInProgress) return;
+      const generation = assignmentGeneration;
       assignmentsDirty = true;
       lastQueuedAssignments = assignmentsJson();
       clearTimeout(assignmentsSaveTimer);
       assignmentsSaveTimer = setTimeout(() => {
         const snapshot = JSON.parse(assignmentsJson());
         assignmentSaveChain = assignmentSaveChain.catch(() => {}).then(async () => {
+          if (generation !== assignmentGeneration || exitAllInProgress) return;
           try {
             await dbPut("courtAssignments", Object.keys(snapshot).length ? snapshot : {});
             state.assignmentVersion = JSON.stringify(snapshot);
@@ -2323,7 +2328,7 @@
           gamesMode === "all" ? dbGet("games").catch(() => ({})) :
             gamesMode === "today" ? loadTodayGames() : Promise.resolve(null),
           dbGet("partnerPairs").catch(() => ({})),
-          dbGet("courtAssignments").catch(() => null)
+          dbGet("courtAssignments").catch(() => undefined)
         ]);
         members = rawMembers;
         if (members === null) members = await seedMembers(false);
@@ -2333,7 +2338,7 @@
           state.gamesLoadedAll = gamesMode === "all";
         }
         state.partnerPairs = pairs || {};
-        if (!assignmentsDirty && remoteAssignments !== null) {
+        if (!assignmentsDirty && !exitAllInProgress && remoteAssignments !== undefined) {
           state.courtAssignments = remoteAssignments || {};
           state.assignmentVersion = assignmentsJson();
           lastQueuedAssignments = state.assignmentVersion;
@@ -2373,9 +2378,10 @@
           if (raw) state.members = normalizeMembers(raw);
         });
         register("courtAssignments", raw => {
-          if (assignmentsDirty) return;
+          if (assignmentsDirty || exitAllInProgress) return;
           state.courtAssignments = raw || {};
           state.assignmentVersion = assignmentsJson();
+          lastQueuedAssignments = state.assignmentVersion;
         });
         register("games", raw => {
           if (!raw) { state.games = {}; return; }
@@ -2831,7 +2837,7 @@
     let todayCountSource = null;
     let todayCountDate = "";
     let todayCountCache = new Map();
-    function todayGameCount(memberId) {
+    function historicalTodayGameCount(memberId) {
       const todayKey = new Date().toISOString().slice(0, 10);
       if (todayCountSource !== state.games || todayCountDate !== todayKey) {
         todayCountSource = state.games;
@@ -2846,6 +2852,35 @@
         });
       }
       return todayCountCache.get(memberId) || 0;
+    }
+
+    // 운영 화면 횟수만 전체 퇴장 시점 이후의 경기로 계산합니다.
+    // 통계는 historicalTodayGameCount를 사용하여 원본 기록을 보존합니다.
+    let sessionCountGames = null;
+    let sessionCountMembers = null;
+    let sessionCountDate = "";
+    let sessionCountCache = new Map();
+    function todayGameCount(memberId) {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      if (sessionCountGames !== state.games || sessionCountMembers !== state.members || sessionCountDate !== todayKey) {
+        sessionCountGames = state.games;
+        sessionCountMembers = state.members;
+        sessionCountDate = todayKey;
+        sessionCountCache = new Map();
+        Object.values(state.games || {}).forEach(game => {
+          if (!Array.isArray(game.players)) return;
+          const isToday = [game.startedAt || game.endedAt, game.endedAt || game.startedAt]
+            .some(value => String(value || "").slice(0, 10) === todayKey);
+          if (!isToday) return;
+          const started = Date.parse(game.startedAt || game.endedAt || "");
+          game.players.forEach(id => {
+            const reset = Number(state.members[id]?.gameCountResetAt || 0);
+            if (reset && (!Number.isFinite(started) || started < reset)) return;
+            sessionCountCache.set(id, (sessionCountCache.get(id) || 0) + 1);
+          });
+        });
+      }
+      return sessionCountCache.get(memberId) || 0;
     }
 
     function playerCard(member, selectable = true) {
@@ -2874,7 +2909,7 @@
     }
 
     function renderWaiting() {
-      if (state.isAdmin && !promotionInProgress && assignmentsJson() !== lastQueuedAssignments) scheduleAssignmentSave();
+      if (state.isAdmin && !exitAllInProgress && !promotionInProgress && assignmentsJson() !== lastQueuedAssignments) scheduleAssignmentSave();
       const grid = $("courtGrid");
       const assignedIds = assignedPlayerIds();
       grid.innerHTML = "";
@@ -3064,7 +3099,7 @@
     // 같은 3~4명이 바로 재편성되지 않도록 신규 대기 인원을 섞습니다.
     function lastFinishedPlayerIds() {
       const last = Object.values(state.games || {})
-        .filter((game) => game?.status === "DONE" && Array.isArray(game.players) && game.players.length === 4)
+        .filter((game) => game?.status === "DONE" && Array.isArray(game.players) && game.players.length === 4 && game.players.every(id => !state.members[id]?.gameCountResetAt || Date.parse(game.startedAt || game.endedAt || "") >= Number(state.members[id].gameCountResetAt)))
         .sort((a, b) => String(b.endedAt || b.startedAt || "").localeCompare(String(a.endedAt || a.startedAt || "")))[0];
       return new Set(last?.players || []);
     }
@@ -3435,7 +3470,7 @@
           .slice(0, 80)
           .forEach((m, index) => {
             const attendance = memberMonthlyAttendance(m.id);
-            const today = todayGameCount(m.id);
+            const today = historicalTodayGameCount(m.id);
             const tr = document.createElement("tr");
             tr.innerHTML = `
               <td>${index + 1}</td>
@@ -3632,30 +3667,53 @@
     }
 
     async function adminExitAllWaiting() {
-      if (!confirm("대기화면의 모든 회원을 퇴장 처리할까요? 진행중 게임도 종료 처리됩니다.")) return;
-      const updates = {};
-      memberList().forEach((member) => {
-        if (member.status !== "DEFAULT") {
+      if (!state.isAdmin) return noAdminAccess();
+      if (exitAllInProgress) return;
+      if (promotionInProgress || finishingGames.size || startingGame) return toast("경기 처리 중입니다. 완료 후 다시 시도해주세요.");
+      if (!confirm("모든 회원을 퇴장시키고 운영 화면의 게임 횟수를 초기화할까요? 진행중 게임은 종료되며 기존 통계는 보존됩니다.")) return;
+      exitAllInProgress = true;
+      assignmentGeneration++;
+      clearTimeout(assignmentsSaveTimer);
+      try {
+        await assignmentSaveChain.catch(() => {});
+        const [rawMembers, rawGames] = await Promise.all([dbGet("members"), dbGet("games")]);
+        const resetAt = Date.now();
+        const endedAt = new Date(resetAt).toISOString();
+        const updates = { courtAssignments: null };
+        Object.values(normalizeMembers(rawMembers || {})).forEach(member => {
           updates[`members/${member.id}/status`] = "DEFAULT";
-          updates[`members/${member.id}/updatedAt`] = now();
-        }
-      });
-      activeGames().forEach((game) => {
-        updates[`games/${game.id}/status`] = "DONE";
-        updates[`games/${game.id}/endedAt`] = game.endedAt || now();
-        updates[`games/${game.id}/adminEnded`] = true;
-      });
-      if (!Object.keys(updates).length) {
-        toast("퇴장 처리할 대기자가 없습니다.");
-        return;
+          updates[`members/${member.id}/updatedAt`] = endedAt;
+          updates[`members/${member.id}/gameCountResetAt`] = resetAt;
+        });
+        Object.entries(rawGames || {}).forEach(([id, game]) => {
+          if (game?.status !== "PLAY") return;
+          updates[`games/${id}/status`] = "DONE";
+          updates[`games/${id}/endedAt`] = game.endedAt || endedAt;
+          updates[`games/${id}/adminEnded`] = true;
+        });
+        await saveGameUpdates(updates);
+        state.courtAssignments = {};
+        state.selected.clear();
+        assignmentsDirty = false;
+        state.assignmentVersion = assignmentsJson();
+        lastQueuedAssignments = state.assignmentVersion;
+        state.members = Object.fromEntries(Object.entries(state.members).map(([id, m]) =>
+          [id, { ...m, status: "DEFAULT", updatedAt: endedAt, gameCountResetAt: resetAt }]));
+        state.games = Object.fromEntries(Object.entries(state.games).map(([id, g]) =>
+          [id, g.status === "PLAY" ? { ...g, status: "DONE", endedAt: g.endedAt || endedAt, adminEnded: true } : g]));
+        closeModal();
+        const loaded = await loadData();
+        setView("waiting");
+        toast(loaded ? "전체 퇴장 및 게임 횟수 초기화 완료" : "전체 퇴장 저장 완료. 새로고침하여 확인해주세요.");
+      } catch (error) {
+        console.error("전체 퇴장 실패:", error);
+        assignmentsDirty = false;
+        lastQueuedAssignments = assignmentsJson();
+        toast(error?.message || "전체 퇴장 저장 실패. 연결 및 권한을 확인해주세요.");
+      } finally {
+        exitAllInProgress = false;
+        await loadData();
       }
-      await dbPatch("/", updates);
-      state.courtAssignments = {};
-      state.selected.clear();
-      closeModal();
-      await loadData();
-      setView("waiting");
-      toast("대기화면 전체 퇴장 처리했습니다.");
     }
 
     function partnerSearchField(id, label, members) {
@@ -4264,11 +4322,13 @@
       toast("카톡 오픈채팅방을 열었습니다.");
     }
 
+    let startingGame = false;
     async function startGame(court, assignedPlayers = null) {
+      if (exitAllInProgress || startingGame) return toast("다른 경기 처리가 진행 중입니다.");
       if (!state.isAdmin) return noAdminAccess();
       const players = assignedPlayers ? [...assignedPlayers] : Array.from(state.selected);
       if (players.length !== 4 || new Set(players).size !== 4) return toast("선수 4명을 중복 없이 배정해주세요.");
-      if (players.some(id => state.members[id]?.status === "REST")) return toast("휴식 중인 선수가 있습니다. 선수 수정 후 경기 시작해주세요.");
+      if (players.some(id => state.members[id]?.status !== "WAIT")) return toast("대기 상태가 아닌 선수가 있습니다. 선수 수정 후 경기 시작해주세요.");
       if (!isGameCourt(court)) return toast("경기 시작은 1~5번 코트에서만 가능합니다.");
       if (activeGames().some(g => Number(g.court) === Number(court))) return toast(`${court}번 코트는 이미 경기 중입니다.`);
       if (!(state.courtAssignments[court] || []).length) return toast("코트 배정을 먼저 저장해주세요.");
@@ -4283,12 +4343,14 @@
       });
       // 게임 시작과 선수들의 상태 변경, 코트 배정 해제를 하나의 요청으로 기록합니다.
       updates[`courtAssignments/${court}`] = null;
+      startingGame = true;
       try {
         await flushCourtAssignmentsBeforeGame();
         await saveGameUpdates(updates);
       } catch (error) {
         console.error("경기 시작 오류:", error);
         toast(error.message || "경기 시작 저장에 실패했습니다. 코트 배정은 유지됩니다.");
+        startingGame = false;
         return;
       }
       delete state.courtAssignments[court];
@@ -4299,6 +4361,7 @@
       closeModal();
       await loadData();
       setView("waiting");
+      startingGame = false;
       toast("게임을 시작했습니다.");
     }
     // 1~5번 경기 코트 종료 후 6~10번 대기 코트를 최신 Firebase 값에서 직접 승격.
@@ -4354,6 +4417,7 @@
 
     const finishingGames = new Set();
     async function finishGame(gameId) {
+      if (exitAllInProgress) return toast("전체 퇴장 처리 중입니다.");
       if (!state.isAdmin) return noAdminAccess();
       const game = state.games[gameId];
       if (!game || game.status !== "PLAY" || finishingGames.has(gameId)) return;
@@ -4724,6 +4788,5 @@
   </script>
 </body>
 </html>
-
 
 
