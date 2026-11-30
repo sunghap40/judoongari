@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>주둥아리 배드민턴 · v29 회원 음영 안정화</title>
+  <title>주둥아리 배드민턴 · v30 회원 등록·로그인 안정화</title>
   <style>
     :root {
       --bg: #071827;
@@ -2152,7 +2152,8 @@
       const name = normalizeName(value.name || key);
       if (!name || name === "undefined") return null;
       const grade = String(value.grade || value.level || "D").trim().toUpperCase();
-      const isGuest = Boolean(value.isGuest || value.guest || key.startsWith("guest_") || grade === "G");
+      const flag = (v) => v === true || v === 1 || v === "true" || v === "1";
+      const isGuest = value.isGuest != null ? flag(value.isGuest) : value.guest != null ? flag(value.guest) : key.startsWith("guest_") || grade === "G";
       return {
         ...value,
         id: key,
@@ -2164,8 +2165,8 @@
         status: ["WAIT", "PLAY", "DEFAULT", "REST", "EXCLUDED"].includes(value.status) ? value.status : "DEFAULT",
         isGuest,
         guest: isGuest,
-        admin: Boolean(value.admin || value.role === "admin" || value.isAdmin),
-        finance: Boolean(value.finance || value.role === "finance" || value.financeManager),
+        admin: value.admin != null ? flag(value.admin) : value.role === "admin" || flag(value.isAdmin),
+        finance: value.finance != null ? flag(value.finance) : value.role === "finance" || flag(value.financeManager),
         games: Number(value.games || value.gameCount || 0),
         updatedAt: value.updatedAt || now()
       };
@@ -2382,7 +2383,7 @@
           realtimeUnsubscribers.push(() => ref.off("value", handler));
         };
         register("members", raw => {
-          if (raw) state.members = normalizeMembers(raw);
+          state.members = normalizeMembers(raw || {});
         });
         register("courtAssignments", raw => {
           if (assignmentsDirty || exitAllInProgress) return;
@@ -2433,58 +2434,84 @@
       });
     }
 
-    function findMemberByName(name) {
-      const clean = normalizeName(name);
-      return memberList().find((m) => normalizeName(m.name) === clean);
+    const loginNameKey = name => normalizeName(name).normalize("NFC").replace(/\s+/g, "").toLowerCase();
+    const guestKey = name => "guest_v30_" + Array.from(loginNameKey(name), c => c.codePointAt(0).toString(16)).join("_");
+    let loginBusy = false;
+    let memberSaveBusy = false;
+    async function freshMembers() {
+      const raw = await dbGet("members");
+      if (raw === null) throw new Error("회원 명단이 비어 있습니다. 운영진에게 문의하세요.");
+      state.members = normalizeMembers(raw);
+      return Object.values(state.members);
     }
-
-    async function enterAsMember() {
-      const name = normalizeName($("loginName").value);
-      if (!name) return toast("이름을 입력하세요.");
-      const member = findMemberByName(name);
-      if (!member) {
-        openGuestModal(name);
-        return;
-      }
-      state.currentUser = member;
+    function matchingMembers(list, name) {
+      return list.filter(m => loginNameKey(m.name) === loginNameKey(name));
+    }
+    async function finishMemberLogin(member) {
+      // 재로그인이 경기 중인 회원의 상태를 대기로 덮어쓰지 않도록 합니다.
+      const status = member.status === "DEFAULT" ? "WAIT" : member.status;
+      if (status !== member.status) await dbPatch(`members/${member.id}`, { status, updatedAt: now() });
+      state.currentUser = { ...member, status };
       state.isRepresentative = false;
-      sessionStorage.setItem("clubUserId", member.id);
-      // v20 호환: 회원관리에서 운영진으로 지정된 회원은 기존처럼 운영진 메뉴를 사용합니다.
       state.isAdmin = member.admin === true;
+      sessionStorage.setItem("clubUserId", member.id);
       if (state.isAdmin) sessionStorage.setItem("clubAdmin", "1");
       else sessionStorage.removeItem("clubAdmin");
-      await dbPatch(`members/${member.id}`, { status: "WAIT", updatedAt: now() });
+      closeModal();
       await loadData();
       showApp();
       toast(`${member.name}님 입장했습니다.`);
     }
-
+    function chooseExistingMember(matches, name) {
+      showModal("동일 이름 회원 확인", `<p>동일 이름이 여러 건 있습니다. 본인의 정보를 선택하세요. 확실하지 않으면 운영진에게 문의하세요.</p><select id="duplicateLoginId" class="court-edit-search"><option value="">선택하세요</option>${matches.map(m => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.name)} · ${m.isGuest ? "게스트" : "회원"} · ${escapeHtml(m.gender)} · ${escapeHtml(m.grade)} · ${escapeHtml(m.birthYear || "출생년도 미등록")} · ${escapeHtml(m.id.slice(-8))}</option>`).join("")}</select>`, [["취소", closeModal], ["입장", async () => {
+        const id = $("duplicateLoginId").value;
+        if (!id) return toast("회원 정보를 선택하세요.");
+        await runLogin(async () => {
+          const current = matchingMembers(await freshMembers(), name).find(m => m.id === id);
+          if (!current) throw new Error("회원 정보가 변경되었습니다. 다시 로그인하세요.");
+          await finishMemberLogin(current);
+        });
+      }, "confirm"]]);
+    }
+    async function runLogin(action) {
+      if (loginBusy) return;
+      loginBusy = true;
+      const buttons = [$("memberLoginBtn"), $("guestLoginBtn")].filter(Boolean);
+      buttons.forEach(b => b.disabled = true);
+      try { await action(); }
+      catch (error) { console.error(error); toast("입장 실패: " + (error.message || error)); }
+      finally { loginBusy = false; buttons.forEach(b => b.disabled = false); }
+    }
+    async function enterAsMember() {
+      const name = normalizeName($("loginName").value);
+      if (!name) return toast("이름을 입력하세요.");
+      await runLogin(async () => {
+        const matches = matchingMembers(await freshMembers(), name);
+        if (matches.length > 1) return chooseExistingMember(matches, name);
+        if (matches.length === 1) return finishMemberLogin(matches[0]);
+        // 일반 로그인에서는 신규 회원을 자동 생성하지 않습니다.
+        toast("등록된 이름이 없습니다. 게스트 입장 또는 운영진 등록을 이용하세요.");
+      });
+    }
     async function enterAsGuest(guestInfo = {}) {
       const name = normalizeName(guestInfo.name || $("loginName").value);
       if (!name) return toast("게스트 이름이 필요합니다.");
-      const id = `guest_${memberId(name)}_${Date.now()}`;
-      const guest = {
-        id,
-        name,
-        grade: String(guestInfo.grade || "D").toUpperCase(),
-        level: String(guestInfo.grade || "D").toUpperCase(),
-        gender: guestInfo.gender || "남",
-        birthYear: guestInfo.birthYear || "",
-        status: "WAIT",
-        isGuest: true,
-        guest: true,
-        games: 0,
-        createdAt: now(), updatedAt: now()
-      };
-      state.currentUser = guest;
-      state.isRepresentative = false;
-      state.isAdmin = false;
-      sessionStorage.removeItem("clubAdmin");
-      sessionStorage.setItem("clubUserId", id);
-      await dbPut(`members/${id}`, guest);
-      await loadData();
-      showApp();
-      toast(`${name}님 게스트로 입장했습니다.`);
+      await runLogin(async () => {
+        const matches = matchingMembers(await freshMembers(), name);
+        if (matches.length > 1) return chooseExistingMember(matches, name);
+        if (matches.length === 1) return finishMemberLogin(matches[0]);
+        if (Array.from(loginNameKey(name)).length > 60) throw new Error("이름이 너무 깁니다.");
+        const id = guestKey(name);
+        const grade = String(guestInfo.grade || "D").toUpperCase();
+        const guest = { id, name, grade, level: grade, gender: guestInfo.gender || "남", birthYear: guestInfo.birthYear || "", status: "WAIT", isGuest: true, guest: true, games: 0, createdAt: now(), updatedAt: now() };
+        // 같은 이름으로 동시에 등록하더라도 한 ID에 최초 1회만 생성합니다.
+        await ensureAuthUser();
+        const ref = firebaseApp().database().ref(`members/${id}`);
+        const result = await ref.transaction(current => current === null ? guest : undefined, undefined, false);
+        const saved = normalizeMemberRecord(id, result.snapshot.val());
+        if (!saved || loginNameKey(saved.name) !== loginNameKey(name)) throw new Error("회원 정보 충돌: 운영진에게 문의하세요.");
+        await finishMemberLogin(saved);
+      });
     }
 
     async function logout() {
@@ -3549,6 +3576,9 @@
       ]);
     }
     function renderAll() {
+      if (!state.isRepresentative && state.currentUser?.id && state.members[state.currentUser.id]) {
+        state.currentUser = state.members[state.currentUser.id];
+      }
       if (state.view === "waiting") renderWaiting();
       else if (state.view === "playing") renderPlaying();
       else if (state.view === "gradeMatch") renderGradeMatch();
@@ -4091,7 +4121,6 @@
             grade: $("gGrade").value,
             birthYear
           };
-          closeModal();
           await enterAsGuest(info);
         }, "confirm"]
       ]);
@@ -4113,9 +4142,8 @@
       `, [
         ["취소", closeModal],
         ["업데이트", async () => {
+          if (memberSaveBusy) return;
           const next = {
-            ...(member || {}),
-            id: member?.id || memberId(`${$("mName").value}_${Date.now()}`),
             name: normalizeName($("mName").value),
             grade: $("mGrade").value,
             level: $("mGrade").value,
@@ -4126,15 +4154,34 @@
             admin: $("mAdmin").value === "true",
             finance: $("mFinance").value === "true",
             financeManager: $("mFinance").value === "true",
-            role: $("mAdmin").value === "true" ? "admin" : $("mFinance").value === "true" ? "finance" : "member",
-            updatedAt: now(),
-            createdAt: member?.createdAt || now()
+            role: $("mAdmin").value === "true" ? "admin" : $("mFinance").value === "true" ? "finance" : "member"
           };
           if (!next.name) return toast("이름을 입력하세요.");
-          await dbPut(`members/${next.id}`, next);
-          closeModal();
-          await loadData();
-          toast("회원 정보가 저장되었습니다.");
+          if (!next.isGuest && next.grade === "G") return toast("정회원의 급수를 S~E로 선택하세요.");
+          if (next.birthYear && (+next.birthYear < 1900 || +next.birthYear > 2100)) return toast("출생년도를 확인하세요.");
+          memberSaveBusy = true;
+          try {
+            const list = await freshMembers();
+            const current = member ? list.find(m => m.id === member.id) : null;
+            if (member && !current) throw new Error("이미 삭제된 회원입니다.");
+            if ((!member || loginNameKey(member.name) !== loginNameKey(next.name)) && matchingMembers(list, next.name).some(m => m.id !== member?.id)) throw new Error("동일 이름이 이미 등록되어 있습니다. 기존 회원을 수정하세요.");
+            if (current) {
+              // 편집창에서 실제 변경한 항목만 저장하여 경기 상태와 통계를 보존합니다.
+              const patch = Object.fromEntries(Object.entries(next).filter(([k,v]) => v !== member[k]));
+              if (Object.keys(patch).length) {
+                await dbPatch(`members/${current.id}`, { ...patch, updatedAt: now() });
+              }
+            } else {
+              const id = memberId(`${next.name}_${Date.now()}`);
+              await dbPut(`members/${id}`, { ...next, id, status: "DEFAULT", games: 0, createdAt: now(), updatedAt: now() });
+            }
+            closeModal();
+            const ok = await loadData();
+            toast(ok ? "회원 정보가 저장되었습니다." : "저장 완료 · 새로고침하여 확인하세요.");
+          } catch (error) {
+            console.error(error);
+            toast("회원 저장 실패: " + (error.message || error));
+          } finally { memberSaveBusy = false; }
         }, "confirm"]
       ]);
     }
